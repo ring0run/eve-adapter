@@ -36,6 +36,7 @@ const DEFAULT_WORKSPACE_ROOT = "/workspace";
 const DEFAULT_SIZE: SandboxSize = "micro";
 const DEFAULT_IDLE_HIBERNATE_SECS = 180;
 const DEFAULT_HARD_TTL_SECS = 3 * 86_400;
+const DEFAULT_COMMAND_TIMEOUT_SECS = 600;
 const MAX_READ_BYTES = 55 * 1024 * 1024;
 const CHUNK_RAW_BYTES = 384 * 1024;
 const PID_FILE_PREFIX = "/tmp/.eve-sbx-spawn-";
@@ -125,6 +126,7 @@ export interface Ring0SandboxEnvironmentOptions {
   readonly size?: SandboxSize;
   readonly idleHibernateSecs?: number;
   readonly hardTtlSecs?: number;
+  readonly commandTimeoutSecs?: number;
   readonly env?: Readonly<Record<string, string>>;
   readonly networkPolicy?: Ring0ProviderPolicyInput;
   readonly workspaceRoot?: string;
@@ -142,6 +144,7 @@ export interface Ring0SandboxOpenOptions {
   readonly size?: SandboxSize;
   readonly idleHibernateSecs?: number;
   readonly hardTtlSecs?: number;
+  readonly commandTimeoutSecs?: number;
 }
 
 export interface Ring0SandboxExtensions {
@@ -475,6 +478,7 @@ export function createRing0SandboxDefinition(
     sandboxId: string,
     sandboxName: string,
     workspaceRoot: string,
+    commandTimeoutSecs: number,
   ): EveSandboxConnection<Ring0SandboxExtensions> {
     const encoder = new TextEncoder();
 
@@ -623,14 +627,14 @@ export function createRing0SandboxDefinition(
             client
               .execStream(
                 sandboxId,
-                { cmd: wrapped, cwd: options.workingDirectory, env: envPayload },
+                { cmd: wrapped, cwd: options.workingDirectory, env: envPayload, timeout_secs: commandTimeoutSecs },
                 runSignal,
               )
               .catch(async (error: unknown) => {
                 if (error instanceof Ring0Error && error.status === 404) {
                   const jsonRes = await client.exec(
                     sandboxId,
-                    { cmd: wrapped, cwd: options.workingDirectory, env: envPayload },
+                    { cmd: wrapped, cwd: options.workingDirectory, env: envPayload, timeout_secs: commandTimeoutSecs },
                     runSignal,
                   );
                   return new Response(JSON.stringify(jsonRes), {
@@ -759,6 +763,7 @@ export function createRing0SandboxDefinition(
       const defaultSize = options.size ?? DEFAULT_SIZE;
       const defaultIdleHibernateSecs = options.idleHibernateSecs ?? DEFAULT_IDLE_HIBERNATE_SECS;
       const defaultHardTtlSecs = options.hardTtlSecs ?? DEFAULT_HARD_TTL_SECS;
+      const commandTimeoutSecs = options.commandTimeoutSecs ?? DEFAULT_COMMAND_TIMEOUT_SECS;
       const archiveTemplateSnapshots = options.archiveTemplateSnapshots ?? true;
       const namePrefix = options.namePrefix ?? RING0_SESSION_PREFIX;
       const templatePrefix = options.templatePrefix ?? RING0_TEMPLATE_PREFIX;
@@ -840,7 +845,7 @@ export function createRing0SandboxDefinition(
 
           try {
             await ensureWorkspaceRoot(client, builder.id);
-            const connection = createConnection(client, builder.id, templateLabel, workspaceRoot);
+            const connection = createConnection(client, builder.id, templateLabel, workspaceRoot, commandTimeoutSecs);
             await ctx.populate(connection);
             await client.exec(builder.id, { cmd: "sync", timeout_secs: 30 });
             ctx.log(`snapshotting template "${templateLabel}"`);
@@ -868,7 +873,7 @@ export function createRing0SandboxDefinition(
           if (firstExisting) {
             const awake = await ensureAwake(client, firstExisting);
             return {
-              connection: createConnection(client, awake.id, sandboxName, workspaceRoot),
+              connection: createConnection(client, awake.id, sandboxName, workspaceRoot, commandTimeoutSecs),
               state: { version: 1, sandboxId: awake.id, sandboxName },
             };
           }
@@ -905,7 +910,7 @@ export function createRing0SandboxDefinition(
               if (raced) {
                 const awake = await ensureAwake(client, raced);
                 return {
-                  connection: createConnection(client, awake.id, sandboxName, workspaceRoot),
+                  connection: createConnection(client, awake.id, sandboxName, workspaceRoot, commandTimeoutSecs),
                   state: { version: 1, sandboxId: awake.id, sandboxName },
                 };
               }
@@ -919,7 +924,7 @@ export function createRing0SandboxDefinition(
             await client.destroySandbox(created.id).catch(() => {});
             const awake = await ensureAwake(client, winner);
             return {
-              connection: createConnection(client, awake.id, sandboxName, workspaceRoot),
+              connection: createConnection(client, awake.id, sandboxName, workspaceRoot, commandTimeoutSecs),
               state: { version: 1, sandboxId: awake.id, sandboxName },
             };
           }
@@ -929,7 +934,7 @@ export function createRing0SandboxDefinition(
             await ensureWorkspaceRoot(client, awake.id);
           }
           return {
-            connection: createConnection(client, awake.id, sandboxName, workspaceRoot),
+            connection: createConnection(client, awake.id, sandboxName, workspaceRoot, commandTimeoutSecs),
             state: { version: 1, sandboxId: awake.id, sandboxName },
           };
         },
@@ -962,7 +967,7 @@ export function createRing0SandboxDefinition(
             }
             throw error;
           }
-          return createConnection(client, state.sandboxId, state.sandboxName, workspaceRoot);
+          return createConnection(client, state.sandboxId, state.sandboxName, workspaceRoot, commandTimeoutSecs);
         },
 
         async onSessionIdle(ctx, rawState, { signal }) {
