@@ -685,6 +685,8 @@ export interface Ring0ClientOptions {
   edgeUrl?: string;
   apiKey?: string;
   timeoutMs?: number;
+  retryAttempts?: number;
+  retryBaseMs?: number;
   fetch?: typeof globalThis.fetch;
 }
 
@@ -702,8 +704,10 @@ interface InternalRequestOptions {
   query?: Record<string, string | number | boolean | undefined>;
   headers?: Record<string, string>;
   auth?: boolean;
-  responseType?: "json" | "bytes" | "empty";
+  responseType?: "json" | "bytes" | "empty" | "raw";
   timeoutMs?: number;
+  signal?: AbortSignal;
+  retry?: boolean;
 }
 
 /**
@@ -761,6 +765,35 @@ function encodeBase64(data: Uint8Array | ArrayBuffer): string {
   return btoa(binary);
 }
 
+const RETRYABLE_HTTP_STATUS = new Set([429, 502, 503, 504]);
+
+function combineSignals(signal: AbortSignal | undefined, timeoutMs: number): AbortSignal | undefined {
+  const timeout =
+    timeoutMs > 0 && typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function"
+      ? AbortSignal.timeout(timeoutMs)
+      : undefined;
+  if (signal && timeout) {
+    if (typeof AbortSignal.any === "function") return AbortSignal.any([signal, timeout]);
+    return signal;
+  }
+  return signal ?? timeout;
+}
+
+function sleepWithSignal(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.reject(signal.reason);
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal?.reason);
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
 /**
  * Official zero-dependency TypeScript client for the ring0.run Control Plane API (`/api/v1`).
  */
@@ -769,6 +802,8 @@ export class Ring0Client {
   readonly edgeUrl: string;
   readonly apiKey: string;
   readonly timeoutMs: number;
+  readonly retryAttempts: number;
+  readonly retryBaseMs: number;
   private readonly _fetch: typeof globalThis.fetch;
 
   constructor(options: Ring0ClientOptions = {}) {
@@ -778,6 +813,8 @@ export class Ring0Client {
     this.edgeUrl = normalizeEdgeBase(options.edgeUrl ?? env.RING0_EDGE_URL ?? DEFAULT_EDGE_URL);
     this.apiKey = options.apiKey ?? env.RING0_API_KEY ?? "";
     this.timeoutMs = options.timeoutMs ?? 60_000;
+    this.retryAttempts = Math.max(1, options.retryAttempts ?? 1);
+    this.retryBaseMs = Math.max(1, options.retryBaseMs ?? 500);
     this._fetch = options.fetch ?? globalThis.fetch;
 
     if (typeof this._fetch !== "function") {
@@ -817,6 +854,8 @@ export class Ring0Client {
       auth = true,
       responseType = "json",
       timeoutMs = this.timeoutMs,
+      signal,
+      retry = false,
     } = opts;
 
     let url = `${this.apiUrl}/api/v1${path}`;
@@ -838,36 +877,56 @@ export class Ring0Client {
       headers["Authorization"] = `Bearer ${this.apiKey}`;
     }
 
-    const init: RequestInit = { method, headers };
-    if (body !== undefined) {
+    const serializedBody = body !== undefined ? JSON.stringify(body) : undefined;
+    if (serializedBody !== undefined) {
       headers["Content-Type"] = headers["Content-Type"] ?? "application/json";
-      init.body = JSON.stringify(body);
     }
 
-    if (
-      timeoutMs > 0 &&
-      typeof AbortSignal !== "undefined" &&
-      typeof AbortSignal.timeout === "function"
-    ) {
-      init.signal = AbortSignal.timeout(timeoutMs);
+    const maxAttempts = retry ? this.retryAttempts : 1;
+    let response: Response | undefined;
+    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+      const init: RequestInit = { method, headers, body: serializedBody };
+      const effectiveSignal = combineSignals(signal, timeoutMs);
+      if (effectiveSignal) {
+        init.signal = effectiveSignal;
+      }
+      try {
+        response = await this._fetch(url, init);
+      } catch (err: unknown) {
+        if (signal?.aborted) {
+          throw err;
+        }
+        const errMsg = err instanceof Error ? err.message : String(err);
+        throw new Ring0Error(`Network request failed (${method} ${path}): ${errMsg}`, {
+          status: 0,
+          code: "network_error",
+          method,
+          path,
+          cause: err,
+        });
+      }
+
+      if (response.ok) break;
+      if (attempt + 1 < maxAttempts && RETRYABLE_HTTP_STATUS.has(response.status)) {
+        await response.body?.cancel().catch(() => {});
+        const delayMs = Math.min(this.retryBaseMs * 2 ** attempt, 10_000);
+        await sleepWithSignal(delayMs, signal);
+        continue;
+      }
+      await this._throwApiError(response, method, path);
     }
 
-    let response: Response;
-    try {
-      response = await this._fetch(url, init);
-    } catch (err: unknown) {
-      const errMsg = err instanceof Error ? err.message : String(err);
-      throw new Ring0Error(`Network request failed (${method} ${path}): ${errMsg}`, {
+    if (!response) {
+      throw new Ring0Error(`Request failed (${method} ${path})`, {
         status: 0,
         code: "network_error",
         method,
         path,
-        cause: err,
       });
     }
 
-    if (!response.ok) {
-      await this._throwApiError(response, method, path);
+    if (responseType === "raw") {
+      return response as T;
     }
 
     if (responseType === "empty" || response.status === 204) {
@@ -960,7 +1019,7 @@ export class Ring0Client {
   // -------------------------------------------------------------------------
 
   /** POST /api/v1/sandboxes */
-  async createSandbox(req: CreateSandboxRequest = {}): Promise<Sandbox> {
+  async createSandbox(req: CreateSandboxRequest = {}, signal?: AbortSignal): Promise<Sandbox> {
     const payload = stripUndefined({
       name: req.name,
       size: req.size,
@@ -977,21 +1036,33 @@ export class Ring0Client {
       ssh_authorized_keys: req.ssh_authorized_keys,
       network_policy: req.network_policy,
     });
-    return this._request<Sandbox>("POST", "/sandboxes", { body: payload });
+    return this._request<Sandbox>("POST", "/sandboxes", {
+      body: payload,
+      signal,
+      timeoutMs: Math.max(this.timeoutMs, 120_000),
+      retry: true,
+    });
   }
 
   /** GET /api/v1/sandboxes */
-  async listSandboxes(): Promise<Sandbox[]> {
-    return this._request<Sandbox[]>("GET", "/sandboxes");
+  async listSandboxes(signal?: AbortSignal): Promise<Sandbox[]> {
+    return this._request<Sandbox[]>("GET", "/sandboxes", { signal, retry: true });
   }
 
   /** GET /api/v1/sandboxes/{id} */
-  async getSandbox(id: string): Promise<Sandbox> {
-    return this._request<Sandbox>("GET", `/sandboxes/${encodeURIComponent(id)}`);
+  async getSandbox(id: string, signal?: AbortSignal): Promise<Sandbox> {
+    return this._request<Sandbox>("GET", `/sandboxes/${encodeURIComponent(id)}`, {
+      signal,
+      retry: true,
+    });
   }
 
   /** PATCH /api/v1/sandboxes/{id} */
-  async updateSandbox(id: string, patch: UpdateSandboxRequest = {}): Promise<Sandbox> {
+  async updateSandbox(
+    id: string,
+    patch: UpdateSandboxRequest = {},
+    signal?: AbortSignal,
+  ): Promise<Sandbox> {
     const payload = stripUndefined({
       name: patch.name,
       idle_hibernate_secs: patch.idle_hibernate_secs,
@@ -999,18 +1070,25 @@ export class Ring0Client {
     });
     return this._request<Sandbox>("PATCH", `/sandboxes/${encodeURIComponent(id)}`, {
       body: payload,
+      signal,
     });
   }
 
   /** DELETE /api/v1/sandboxes/{id} (204 No Content) */
-  async destroySandbox(id: string): Promise<void> {
+  async destroySandbox(id: string, signal?: AbortSignal): Promise<void> {
     await this._request<void>("DELETE", `/sandboxes/${encodeURIComponent(id)}`, {
       responseType: "empty",
+      signal,
+      retry: true,
     });
   }
 
   /** POST /api/v1/sandboxes/{id}/hibernate */
-  async hibernateSandbox(id: string, opts: HibernateRequest = {}): Promise<HibernateResponse> {
+  async hibernateSandbox(
+    id: string,
+    opts: HibernateRequest = {},
+    signal?: AbortSignal,
+  ): Promise<HibernateResponse> {
     const payload = stripUndefined({
       upload_to_r2: opts.archive ?? opts.upload_to_r2,
     });
@@ -1020,18 +1098,27 @@ export class Ring0Client {
       `/sandboxes/${encodeURIComponent(id)}/hibernate`,
       {
         body: hasBody ? payload : undefined,
+        signal,
+        timeoutMs: Math.max(this.timeoutMs, 120_000),
       },
     );
   }
 
   /** POST /api/v1/sandboxes/{id}/wake */
-  async wakeSandbox(id: string, opts: WakeRequest = {}): Promise<WakeResponse> {
+  async wakeSandbox(
+    id: string,
+    opts: WakeRequest = {},
+    signal?: AbortSignal,
+  ): Promise<WakeResponse> {
     const payload = stripUndefined({
       reason: opts.reason,
     });
     const hasBody = Object.keys(payload).length > 0;
     return this._request<WakeResponse>("POST", `/sandboxes/${encodeURIComponent(id)}/wake`, {
       body: hasBody ? payload : undefined,
+      signal,
+      timeoutMs: Math.max(this.timeoutMs, 120_000),
+      retry: true,
     });
   }
 
@@ -1076,13 +1163,18 @@ export class Ring0Client {
   }
 
   /** POST /api/v1/sandboxes/{id}/stop */
-  async stopSandbox(id: string, opts: StopRequest = {}): Promise<StopResponse> {
+  async stopSandbox(
+    id: string,
+    opts: StopRequest = {},
+    signal?: AbortSignal,
+  ): Promise<StopResponse> {
     const payload = stripUndefined({
       take_final_snapshot: opts.take_final_snapshot,
     });
     const hasBody = Object.keys(payload).length > 0;
     return this._request<StopResponse>("POST", `/sandboxes/${encodeURIComponent(id)}/stop`, {
       body: hasBody ? payload : undefined,
+      signal,
     });
   }
 
@@ -1091,15 +1183,26 @@ export class Ring0Client {
   // -------------------------------------------------------------------------
 
   /** POST /api/v1/sandboxes/{id}/commands */
-  async exec(id: string, req: ExecRequest): Promise<ExecResponse>;
-  async exec(id: string, cmd: string, opts?: Omit<ExecRequest, "cmd">): Promise<ExecResponse>;
+  async exec(id: string, req: ExecRequest, signal?: AbortSignal): Promise<ExecResponse>;
+  async exec(
+    id: string,
+    cmd: string,
+    opts?: Omit<ExecRequest, "cmd">,
+    signal?: AbortSignal,
+  ): Promise<ExecResponse>;
   async exec(
     id: string,
     cmdOrReq: string | ExecRequest,
-    extraOpts: Omit<ExecRequest, "cmd"> = {},
+    extraOptsOrSignal?: Omit<ExecRequest, "cmd"> | AbortSignal,
+    maybeSignal?: AbortSignal,
   ): Promise<ExecResponse> {
+    const isSignalArg =
+      typeof AbortSignal !== "undefined" && extraOptsOrSignal instanceof AbortSignal;
     const req: ExecRequest =
-      typeof cmdOrReq === "string" ? { cmd: cmdOrReq, ...extraOpts } : { ...cmdOrReq };
+      typeof cmdOrReq === "string"
+        ? { cmd: cmdOrReq, ...(isSignalArg ? {} : (extraOptsOrSignal ?? {})) }
+        : { ...cmdOrReq };
+    const signal = isSignalArg ? extraOptsOrSignal : maybeSignal;
 
     const payload = stripUndefined({
       cmd: req.cmd,
@@ -1117,7 +1220,35 @@ export class Ring0Client {
     return this._request<ExecResponse>("POST", `/sandboxes/${encodeURIComponent(id)}/commands`, {
       body: payload,
       timeoutMs,
+      signal,
     });
+  }
+
+  /** POST /api/v1/sandboxes/{id}/commands/stream (Server-Sent Events) */
+  async execStream(id: string, req: ExecRequest, signal?: AbortSignal): Promise<Response> {
+    const payload = stripUndefined({
+      cmd: req.cmd,
+      cwd: req.cwd,
+      env: req.env,
+      timeout_secs: req.timeout_secs,
+      stdin: req.stdin,
+      max_output_bytes: req.max_output_bytes,
+    });
+    const timeoutMs =
+      typeof req.timeout_secs === "number" && req.timeout_secs > 0
+        ? Math.max(this.timeoutMs, (req.timeout_secs + 15) * 1000)
+        : 0;
+    return this._request<Response>(
+      "POST",
+      `/sandboxes/${encodeURIComponent(id)}/commands/stream`,
+      {
+        body: payload,
+        headers: { Accept: "text/event-stream" },
+        responseType: "raw",
+        timeoutMs,
+        signal,
+      },
+    );
   }
 
   /**
@@ -1128,16 +1259,19 @@ export class Ring0Client {
     id: string,
     path: string,
     opts?: { max_bytes?: number; raw?: false },
+    signal?: AbortSignal,
   ): Promise<ReadFileResponse>;
   async readFile(
     id: string,
     path: string,
     opts: { max_bytes?: number; raw: true },
+    signal?: AbortSignal,
   ): Promise<Uint8Array>;
   async readFile(
     id: string,
     path: string,
     opts: ReadFileOptions = {},
+    signal?: AbortSignal,
   ): Promise<ReadFileResponse | Uint8Array> {
     const raw = Boolean(opts.raw);
     return this._request<ReadFileResponse | Uint8Array>(
@@ -1150,26 +1284,35 @@ export class Ring0Client {
         },
         headers: raw ? { Accept: "application/octet-stream" } : undefined,
         responseType: raw ? "bytes" : "json",
+        signal,
       },
     );
   }
 
   /** PUT /api/v1/sandboxes/{id}/files */
-  async writeFile(id: string, req: WriteFileRequest): Promise<WriteFileResponse>;
+  async writeFile(
+    id: string,
+    req: WriteFileRequest,
+    signal?: AbortSignal,
+  ): Promise<WriteFileResponse>;
   async writeFile(
     id: string,
     path: string,
     content: string | Uint8Array | ArrayBuffer,
     opts?: WriteFileOptions,
+    signal?: AbortSignal,
   ): Promise<WriteFileResponse>;
   async writeFile(
     id: string,
     pathOrReq: string | WriteFileRequest,
-    content?: string | Uint8Array | ArrayBuffer,
+    contentOrSignal?: string | Uint8Array | ArrayBuffer | AbortSignal,
     opts: WriteFileOptions = {},
+    maybeSignal?: AbortSignal,
   ): Promise<WriteFileResponse> {
     let payload: Record<string, unknown>;
+    let signal: AbortSignal | undefined = maybeSignal;
     if (typeof pathOrReq === "string") {
+      const content = contentOrSignal as string | Uint8Array | ArrayBuffer | undefined;
       if (content instanceof Uint8Array || content instanceof ArrayBuffer) {
         payload = stripUndefined({
           path: pathOrReq,
@@ -1185,6 +1328,9 @@ export class Ring0Client {
         });
       }
     } else {
+      if (typeof AbortSignal !== "undefined" && contentOrSignal instanceof AbortSignal) {
+        signal = contentOrSignal;
+      }
       const req = pathOrReq;
       if (req.content instanceof Uint8Array || req.content instanceof ArrayBuffer) {
         payload = stripUndefined({
@@ -1204,6 +1350,7 @@ export class Ring0Client {
 
     return this._request<WriteFileResponse>("PUT", `/sandboxes/${encodeURIComponent(id)}/files`, {
       body: payload,
+      signal,
     });
   }
 
@@ -1215,12 +1362,14 @@ export class Ring0Client {
   async updateNetworkPolicy(
     id: string,
     policy: NetworkPolicy,
+    signal?: AbortSignal,
   ): Promise<UpdateNetworkPolicyResponse> {
     return this._request<UpdateNetworkPolicyResponse>(
       "PUT",
       `/sandboxes/${encodeURIComponent(id)}/network-policy`,
       {
         body: policy,
+        signal,
       },
     );
   }
@@ -1353,7 +1502,11 @@ export class Ring0Client {
   // -------------------------------------------------------------------------
 
   /** POST /api/v1/sandboxes/{id}/snapshots */
-  async createSnapshot(id: string, opts: CreateSnapshotRequest = {}): Promise<SnapshotRecord> {
+  async createSnapshot(
+    id: string,
+    opts: CreateSnapshotRequest = {},
+    signal?: AbortSignal,
+  ): Promise<SnapshotRecord> {
     const payload = stripUndefined({
       label: opts.label,
       upload_to_r2: opts.archive ?? opts.upload_to_r2,
@@ -1364,19 +1517,23 @@ export class Ring0Client {
       `/sandboxes/${encodeURIComponent(id)}/snapshots`,
       {
         body: hasBody ? payload : undefined,
+        signal,
+        timeoutMs: Math.max(this.timeoutMs, 300_000),
       },
     );
   }
 
   /** GET /api/v1/snapshots */
-  async listSnapshots(): Promise<SnapshotRecord[]> {
-    return this._request<SnapshotRecord[]>("GET", "/snapshots");
+  async listSnapshots(signal?: AbortSignal): Promise<SnapshotRecord[]> {
+    return this._request<SnapshotRecord[]>("GET", "/snapshots", { signal, retry: true });
   }
 
   /** DELETE /api/v1/snapshots/{snapshot_id} (204 No Content) */
-  async deleteSnapshot(snapshotId: string): Promise<void> {
+  async deleteSnapshot(snapshotId: string, signal?: AbortSignal): Promise<void> {
     await this._request<void>("DELETE", `/snapshots/${encodeURIComponent(snapshotId)}`, {
       responseType: "empty",
+      signal,
+      retry: true,
     });
   }
 
