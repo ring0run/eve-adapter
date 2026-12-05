@@ -31,6 +31,7 @@ import {
   type WriteFileOptions,
   type WriteFileResponse,
 } from "./vendor-ring0-sdk.js";
+import { buildEnvExportsPrefix } from "./eve-provider.js";
 
 export interface EveHeaderTransformValue {
   secretRef?: string;
@@ -49,9 +50,19 @@ export interface EveHeaderTransformValue {
   attach_oidc_token?: boolean;
 }
 
+export interface EveNetworkMatcher {
+  exact?: string;
+  startsWith?: string;
+  regex?: string;
+}
+
 export interface EveMatchFilter {
   methods?: string[];
+  method?: readonly string[];
   pathPrefix?: string;
+  path?: EveNetworkMatcher;
+  headers?: readonly { key?: EveNetworkMatcher; value?: EveNetworkMatcher }[];
+  queryString?: readonly { key?: EveNetworkMatcher; value?: EveNetworkMatcher }[];
 }
 
 export interface EveTransformRule {
@@ -157,7 +168,11 @@ export interface EveNetworkPolicyObject {
   mode?: "allow-all" | "deny-all" | "custom" | "open" | "deny" | "allow";
   outbound?: "allow-all" | "deny-all" | "custom" | "open" | "deny" | "allow";
   inbound?: InboundMode;
-  allow?: string[] | Record<string, EveAllowDomainRule | EveAllowDomainRule[]>;
+  allow?: readonly string[] | Record<string, EveAllowDomainRule | readonly EveAllowDomainRule[]>;
+  subnets?: {
+    allow?: readonly string[];
+    deny?: readonly string[];
+  };
   allowDomains?: string[];
   allow_domains?: string[];
   transformHeaders?:
@@ -280,8 +295,14 @@ interface HeaderDefaults {
   methods?: string[];
   pathPrefix?: string;
   placeholder?: string;
+  defaultEmptyPlaceholder?: boolean;
   forwardURL?: string;
   attachOIDCToken?: boolean;
+}
+
+export interface TranslateEveNetworkPolicyOptions {
+  /** Reject Eve policy clauses ring0 cannot enforce (such as subnets or regex/header matchers). */
+  strict?: boolean;
 }
 
 function sanitizeTokenSegment(str: string): string {
@@ -306,12 +327,37 @@ function normalizeOutboundMode(mode: string | undefined, hasAllowSignals: boolea
   return hasAllowSignals ? "allow" : "open";
 }
 
+function extractMatchFilter(
+  match: EveMatchFilter | undefined,
+  strict: boolean,
+): { methods: string[]; pathPrefix: string } {
+  if (!match) return { methods: [], pathPrefix: "" };
+  if (strict && match.headers && match.headers.length > 0) {
+    throw new Error("ring0 networkPolicy does not support match.headers filters");
+  }
+  if (strict && match.queryString && match.queryString.length > 0) {
+    throw new Error("ring0 networkPolicy does not support match.queryString filters");
+  }
+  let pathPrefix = match.pathPrefix ?? "";
+  if (match.path) {
+    if (typeof match.path.startsWith === "string") {
+      pathPrefix = match.path.startsWith;
+    } else if (strict) {
+      throw new Error("ring0 networkPolicy supports match.path.startsWith only");
+    }
+  }
+  const methods = [...(match.methods ?? match.method ?? [])];
+  return { methods, pathPrefix };
+}
+
 function pushHeaderEntries(
   credentials: CredentialRule[],
   domain: string,
   headersObj: Record<string, string | EveHeaderTransformValue | undefined>,
   defaults: HeaderDefaults = {},
 ): void {
+  const fallbackPlaceholder = (headerName: string) =>
+    defaults.defaultEmptyPlaceholder ? "" : defaultPlaceholder(domain, headerName);
   for (const [headerName, spec] of Object.entries(headersObj)) {
     if (spec == null) continue;
     if (typeof spec === "string") {
@@ -320,7 +366,7 @@ function pushHeaderEntries(
         methods: defaults.methods ?? [],
         path_prefix: defaults.pathPrefix ?? "",
         header_name: headerName,
-        placeholder: defaults.placeholder ?? defaultPlaceholder(domain, headerName),
+        placeholder: defaults.placeholder ?? fallbackPlaceholder(headerName),
         secret_ref: spec,
         forward_url: defaults.forwardURL ?? "",
         attach_oidc_token: Boolean(defaults.attachOIDCToken ?? false),
@@ -333,7 +379,7 @@ function pushHeaderEntries(
         path_prefix: spec.pathPrefix ?? spec.path_prefix ?? defaults.pathPrefix ?? "",
         header_name: spec.headerName ?? spec.header_name ?? headerName,
         placeholder:
-          spec.placeholder ?? defaults.placeholder ?? defaultPlaceholder(domain, headerName),
+          spec.placeholder ?? defaults.placeholder ?? fallbackPlaceholder(headerName),
         secret_ref: secretRef,
         forward_url: spec.forwardURL ?? spec.forward_url ?? defaults.forwardURL ?? "",
         attach_oidc_token: Boolean(
@@ -356,6 +402,7 @@ function pushHeaderEntries(
  */
 export function translateEveNetworkPolicy(
   evePolicy: EveNetworkPolicy | null | undefined,
+  options: TranslateEveNetworkPolicyOptions = {},
 ): NetworkPolicy | undefined {
   if (evePolicy == null) {
     return undefined;
@@ -372,8 +419,18 @@ export function translateEveNetworkPolicy(
     };
   }
 
+  const strict = Boolean(options.strict);
+  if (
+    strict &&
+    evePolicy.subnets &&
+    ((evePolicy.subnets.allow?.length ?? 0) > 0 || (evePolicy.subnets.deny?.length ?? 0) > 0)
+  ) {
+    throw new Error("ring0 networkPolicy does not support subnet CIDR rules");
+  }
+
   const allowDomainsSet = new Set<string>();
   const credentials: CredentialRule[] = [];
+  let wildcardOpen = false;
 
   const topForwardURL = evePolicy.forwardURL ?? evePolicy.forward_url ?? "";
   const topAttachOIDC = Boolean(
@@ -384,7 +441,9 @@ export function translateEveNetworkPolicy(
   const rawAllowDomains = evePolicy.allowDomains ?? evePolicy.allow_domains ?? [];
   for (const d of rawAllowDomains) {
     if (typeof d === "string" && d.trim()) {
-      allowDomainsSet.add(d.trim());
+      const trimmed = d.trim();
+      if (trimmed === "*") wildcardOpen = true;
+      else allowDomainsSet.add(trimmed);
     }
   }
 
@@ -392,22 +451,38 @@ export function translateEveNetworkPolicy(
   if (Array.isArray(evePolicy.allow)) {
     for (const d of evePolicy.allow) {
       if (typeof d === "string" && d.trim()) {
-        allowDomainsSet.add(d.trim());
+        const trimmed = d.trim();
+        if (trimmed === "*") wildcardOpen = true;
+        else allowDomainsSet.add(trimmed);
       }
     }
   } else if (evePolicy.allow && typeof evePolicy.allow === "object") {
-    for (const [domain, rules] of Object.entries(evePolicy.allow)) {
-      allowDomainsSet.add(domain);
+    for (const [rawDomain, rules] of Object.entries(evePolicy.allow)) {
+      const domain = rawDomain.trim();
+      if (!domain) continue;
       const list = Array.isArray(rules) ? rules : [rules];
+      if (domain === "*") {
+        if (list.length === 0) {
+          wildcardOpen = true;
+          continue;
+        }
+        if (strict) {
+          throw new Error("ring0 networkPolicy does not support transform or forward rules on wildcard '*'");
+        }
+        wildcardOpen = true;
+        continue;
+      }
+      allowDomainsSet.add(domain);
       for (const rule of list) {
         if (!rule || typeof rule !== "object") continue;
         const ruleForwardURL = rule.forwardURL ?? rule.forward_url ?? topForwardURL;
         const ruleAttachOIDC = Boolean(
           rule.attachOIDCToken ?? rule.attach_oidc_token ?? topAttachOIDC,
         );
-        const ruleMethods = rule.methods ?? rule.match?.methods ?? [];
+        const extracted = extractMatchFilter(rule.match, strict);
+        const ruleMethods = rule.methods ?? extracted.methods;
         const rulePathPrefix =
-          rule.pathPrefix ?? rule.path_prefix ?? rule.match?.pathPrefix ?? "";
+          rule.pathPrefix ?? rule.path_prefix ?? extracted.pathPrefix;
 
         const transforms: EveAllowTransformEntry[] = Array.isArray(rule.transform)
           ? rule.transform
@@ -424,6 +499,7 @@ export function translateEveNetworkPolicy(
                 methods: tr.methods ?? ruleMethods,
                 pathPrefix: tr.pathPrefix ?? tr.path_prefix ?? rulePathPrefix,
                 placeholder: tr.placeholder,
+                defaultEmptyPlaceholder: true,
                 forwardURL: tr.forwardURL ?? tr.forward_url ?? ruleForwardURL,
                 attachOIDCToken:
                   tr.attachOIDCToken ?? tr.attach_oidc_token ?? ruleAttachOIDC,
@@ -622,13 +698,17 @@ export function translateEveNetworkPolicy(
 
   const hasAllowSignals =
     allowDomainsSet.size > 0 || credentials.length > 0 || Boolean(evePolicy.allow);
-  const outbound = normalizeOutboundMode(evePolicy.outbound ?? evePolicy.mode, hasAllowSignals);
+  const explicitMode = evePolicy.outbound ?? evePolicy.mode;
+  const outbound =
+    wildcardOpen && !explicitMode
+      ? "open"
+      : normalizeOutboundMode(explicitMode, hasAllowSignals);
   const inbound: InboundMode = evePolicy.inbound === "open" ? "open" : "ring0-only";
 
   return {
     outbound,
     inbound,
-    allow_domains: Array.from(allowDomainsSet),
+    allow_domains: outbound === "open" ? [] : Array.from(allowDomainsSet),
     credentials,
     budgets,
     approvals,
@@ -726,8 +806,11 @@ export class Ring0EveSandbox {
       stdin = spec.stdin;
     }
 
+    const execCmd =
+      env && Object.keys(env).length > 0 ? `${buildEnvExportsPrefix(env)}${cmd}` : cmd;
+
     const res = await this.client.exec(this.id, {
-      cmd,
+      cmd: execCmd,
       cwd,
       env,
       timeout_secs: timeoutSecs,
@@ -956,3 +1039,30 @@ export async function getSandbox(options: EveGetSandboxOptions = {}): Promise<Ri
   });
   return provider.getSandbox(options);
 }
+
+export { Ring0Client, Ring0Error } from "./vendor-ring0-sdk.js";
+export {
+  buildEnvExportsPrefix,
+  createRing0SandboxDefinition,
+  createRing0SandboxProvider,
+  DIRECT_WRITE_LIMIT_BYTES,
+  parseRing0SseStream,
+  RING0_SESSION_PREFIX,
+  RING0_TEMPLATE_PREFIX,
+  ring0SessionName,
+  type EveProviderErrorFactories,
+  type EveSandboxConnection,
+  type EveSandboxJson,
+  type EveSandboxPrepareContext,
+  type EveSandboxProcess,
+  type EveSandboxSessionContext,
+  type EveSandboxSessionEndOptions,
+  type EveSandboxSessionIdleOptions,
+  type Ring0PreparedArtifact,
+  type Ring0ProviderPolicyInput,
+  type Ring0SandboxEnvironmentOptions,
+  type Ring0SandboxExtensions,
+  type Ring0SandboxOpenOptions,
+  type Ring0SandboxProviderDefinition,
+  type Ring0SessionState,
+} from "./eve-provider.js";
