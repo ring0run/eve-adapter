@@ -30,7 +30,7 @@ import {
   type WakeResponse,
   type WriteFileOptions,
   type WriteFileResponse,
-} from "./vendor-ring0-sdk.js";
+} from "@ring0/sdk";
 import { buildEnvExportsPrefix } from "./eve-provider.js";
 
 export interface EveHeaderTransformValue {
@@ -1040,7 +1040,7 @@ export async function getSandbox(options: EveGetSandboxOptions = {}): Promise<Ri
   return provider.getSandbox(options);
 }
 
-export { Ring0Client, Ring0Error } from "./vendor-ring0-sdk.js";
+export { Ring0Client, Ring0Error } from "@ring0/sdk";
 export {
   buildEnvExportsPrefix,
   createRing0SandboxDefinition,

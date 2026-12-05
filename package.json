@@ -1,6 +1,6 @@
 {
   "name": "@ring0/eve-adapter",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Drop-in Vercel Eve sandbox provider adapter for ring0.run bare-metal microVMs with Safe YOLO network policy translation and Wake-on-HTTP hibernation.",
   "homepage": "https://ring0.run",
   "repository": {
@@ -29,6 +29,9 @@
     "typecheck": "tsc -p tsconfig.test.json --noEmit",
     "build": "tsc -p tsconfig.json",
     "test": "tsc -p tsconfig.test.json && node --test .test-dist/tests/*.test.js"
+  },
+  "dependencies": {
+    "@ring0/sdk": "^0.2.0"
   },
   "devDependencies": {
     "@types/node": "^22.15.0",

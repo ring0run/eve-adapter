@@ -74,7 +74,7 @@ function createFakeApi() {
         if (!sandboxes.has(snap.sandbox_id)) {
           return json(409, {
             error: "failed_precondition",
-            message: `zfs clone ${fromSnap}: cannot open '${fromSnap}': dataset does not exist`,
+            message: `snapshot ${fromSnap}: cannot open '${fromSnap}': dataset does not exist`,
           });
         }
       }

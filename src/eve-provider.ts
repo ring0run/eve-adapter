@@ -22,7 +22,7 @@ import {
   type NetworkPolicy,
   type Sandbox,
   type SandboxSize,
-} from "./vendor-ring0-sdk.js";
+} from "@ring0/sdk";
 import {
   translateEveNetworkPolicy,
   type EveNetworkPolicy,
@@ -239,7 +239,8 @@ export function ring0SessionName(sessionId: string, prefix = RING0_SESSION_PREFI
 }
 
 /** Export statements run inside `bash -lc` so per-call `env` always overrides boot `env_vars`. */
-export function buildEnvExportsPrefix(env: Readonly<Record<string, string>>): string {
+export function buildEnvExportsPrefix(env?: Readonly<Record<string, string>>): string {
+  if (!env) return "";
   const parts: string[] = [];
   for (const [key, value] of Object.entries(env)) {
     if (!SHELL_IDENT.test(key)) continue;
@@ -360,7 +361,7 @@ function isSnapshotMissingError(error: unknown): boolean {
   if (!(error instanceof Ring0Error)) return false;
   const text = `${error.code} ${error.message}`.toLowerCase();
   if ((error.status === 404 || error.status === 400) && text.includes("snapshot")) return true;
-  if (error.status === 409 && (text.includes("dataset does not exist") || text.includes("zfs clone"))) {
+  if (error.status === 409 && (text.includes("dataset does not exist") || text.includes("snapshot"))) {
     return true;
   }
   return false;
