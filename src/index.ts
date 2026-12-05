@@ -1009,7 +1009,7 @@ export function createRing0EveProvider(config: Ring0EveProviderConfig = {}): Rin
         options.idleHibernateSecs ??
         options.idle_hibernate_secs ??
         config.defaultIdleHibernateSecs ??
-        600,
+        0,
       hard_ttl_secs:
         options.hardTtlSecs ?? options.hard_ttl_secs ?? config.defaultHardTtlSecs ?? 86400,
       env_vars: options.env ?? options.env_vars,

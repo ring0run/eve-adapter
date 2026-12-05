@@ -34,7 +34,7 @@ export const DIRECT_WRITE_LIMIT_BYTES = 1_000_000;
 
 const DEFAULT_WORKSPACE_ROOT = "/workspace";
 const DEFAULT_SIZE: SandboxSize = "micro";
-const DEFAULT_IDLE_HIBERNATE_SECS = 180;
+const DEFAULT_IDLE_HIBERNATE_SECS = 0;
 const DEFAULT_HARD_TTL_SECS = 3 * 86_400;
 const DEFAULT_COMMAND_TIMEOUT_SECS = 600;
 const MAX_READ_BYTES = 55 * 1024 * 1024;
@@ -838,7 +838,7 @@ export function createRing0SandboxDefinition(
           const builder = await client.createSandbox({
             name: templateLabel,
             size: defaultSize,
-            idle_hibernate_secs: 600,
+            idle_hibernate_secs: 0,
             hard_ttl_secs: 1800,
             env_vars: { HOME: "/root", ...agentEnv },
             network_policy: OPEN_POLICY,

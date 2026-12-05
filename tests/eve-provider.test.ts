@@ -95,7 +95,7 @@ function createFakeApi() {
         node_id: "node-1",
         ssh_command: `ring0 ssh ${id}`,
         preview_base_url: `https://on.ring0.run/s/${id}`,
-        idle_hibernate_secs: Number(body?.idle_hibernate_secs ?? 180),
+        idle_hibernate_secs: Number(body?.idle_hibernate_secs ?? 0),
         hard_ttl_secs: Number(body?.hard_ttl_secs ?? 259200),
         last_state_change_unix: 1_700_000_000,
         created_at: new Date(1_700_000_000_000 + seq * 1000).toISOString(),
