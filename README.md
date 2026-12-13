@@ -2,6 +2,8 @@
 
 Drop-in **Vercel Eve** (`agent/sandbox.ts`) sandbox provider adapter backed by [`ring0.run`](https://ring0.run) bare-metal Linux microVMs. Translates Eve `networkPolicy` rules into host-enforced Safe YOLO egress controls with durable hibernation, Wake-on-HTTP previews, and live forking.
 
+To provision a sandbox with Eve, use an API key from a subscribed Ring0 organization.
+
 ## Using with AI Agents
 
 If you are using an AI coding agent with this repository, point it to [`AGENTS.md`](./AGENTS.md) and the live platform reference rather than relying on static README lists:
