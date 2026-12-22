@@ -173,9 +173,50 @@ export interface EveProviderErrorFactories {
   readonly SandboxTemplateNotProvisionedError?: new (options: {
     readonly providerName: string;
     readonly reason?: string;
-    readonly templateKey?: string;
+    readonly templateKey: string;
   }) => Error;
 }
+
+export interface Ring0EveSandboxProvider<Env, Session> {
+  readonly name: string;
+  environment(
+    options?: Readonly<
+      Ring0SandboxEnvironmentOptions & {
+        readonly prepare?: (sandbox: Session) => void | Promise<void>;
+        readonly idleTimeoutMs?: number | false;
+      }
+    >,
+  ): Env;
+}
+
+export type BoundRing0SandboxProvider<RawProvider> = RawProvider extends {
+  readonly name: string;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  environment(...args: any[]): infer DefaultEnv;
+}
+  ? DefaultEnv extends {
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      open(...args: any[]): Promise<infer RawSession>;
+    }
+    ? {
+        readonly name: string;
+        environment(
+          options?: Readonly<
+            Ring0SandboxEnvironmentOptions & {
+              readonly prepare?: (
+                sandbox: Omit<RawSession, "delete" | "stop"> & Ring0SandboxExtensions,
+              ) => void | Promise<void>;
+              readonly idleTimeoutMs?: number | false;
+            }
+          >,
+        ): Omit<DefaultEnv, "open"> & {
+          open(
+            options?: Readonly<Ring0SandboxOpenOptions>,
+          ): Promise<RawSession & Ring0SandboxExtensions>;
+        };
+      }
+    : RawProvider
+  : RawProvider;
 
 export interface Ring0SandboxProviderDefinition {
   readonly name: "ring0";
@@ -218,10 +259,10 @@ class DefaultSessionGoneError extends Error {
 
 class DefaultTemplateNotProvisionedError extends Error {
   readonly providerName: string;
-  readonly templateKey?: string;
+  readonly templateKey: string;
 
-  constructor(options: { readonly providerName: string; readonly reason?: string; readonly templateKey?: string }) {
-    super(options.reason ?? `Sandbox template ${options.templateKey ?? ""} is not provisioned.`);
+  constructor(options: { readonly providerName: string; readonly reason?: string; readonly templateKey: string }) {
+    super(options.reason ?? `Sandbox template ${options.templateKey} is not provisioned.`);
     this.name = "SandboxTemplateNotProvisionedError";
     this.providerName = options.providerName;
     this.templateKey = options.templateKey;
@@ -408,13 +449,14 @@ function isStrictNativePolicy(policy: Ring0ProviderPolicyInput): policy is Netwo
     return false;
   }
   const outbound = (policy as Record<string, unknown>).outbound;
-  return outbound === "open" || outbound === "allow" || outbound === "deny";
+  return outbound === "open" || outbound === "allow" || outbound === "deny" || outbound === "learn";
 }
 
 function resolveNetworkPolicy(policy: Ring0ProviderPolicyInput | undefined): NetworkPolicy | undefined {
   if (policy === undefined) return undefined;
   if (isStrictNativePolicy(policy)) {
     return {
+      ...policy,
       outbound: policy.outbound ?? "open",
       inbound: policy.inbound ?? "ring0-only",
       allow_domains: [...(policy.allow_domains ?? [])],
@@ -652,7 +694,8 @@ export function createRing0SandboxDefinition(
         const waitPromise = (async (): Promise<{ exitCode: number }> => {
           try {
             if (contentType.includes("text/event-stream") && response.body) {
-              let exitCode = 0;
+              let exitCode: number | undefined;
+              let sawExitFrame = false;
               for await (const frame of parseRing0SseStream(response.body)) {
                 const payload = frame.data
                   ? (JSON.parse(frame.data) as { readonly data?: string; readonly exit_code?: number })
@@ -662,8 +705,15 @@ export function createRing0SandboxDefinition(
                 } else if (frame.event === "stderr" && payload.data) {
                   stderrCtrl?.enqueue(encoder.encode(payload.data));
                 } else if (frame.event === "exit") {
-                  exitCode = typeof payload.exit_code === "number" ? payload.exit_code : 0;
+                  if (typeof payload.exit_code !== "number" || !Number.isFinite(payload.exit_code)) {
+                    throw new Error("Ring0 exec stream emitted an exit event without a numeric exit_code");
+                  }
+                  exitCode = payload.exit_code;
+                  sawExitFrame = true;
                 }
+              }
+              if (!sawExitFrame || exitCode === undefined) {
+                throw new Error("Ring0 exec stream ended unexpectedly without a terminal exit status");
               }
               closeStreams();
               return { exitCode };
@@ -1019,7 +1069,7 @@ export function createRing0SandboxDefinition(
 }
 
 /**
- * Bind ring0 directly to Eve 1.6's `defineSandboxProvider` module:
+ * Bind ring0 directly to Eve's `defineSandboxProvider` module:
  *
  * ```ts
  * import * as eveProvider from "eve/sandbox/provider";
@@ -1031,6 +1081,6 @@ export function createRing0SandboxProvider<Provider>(
   eve: EveProviderErrorFactories & {
     readonly defineSandboxProvider: (definition: Ring0SandboxProviderDefinition) => Provider;
   },
-): Provider {
-  return eve.defineSandboxProvider(createRing0SandboxDefinition(eve));
+): BoundRing0SandboxProvider<Provider> {
+  return eve.defineSandboxProvider(createRing0SandboxDefinition(eve)) as BoundRing0SandboxProvider<Provider>;
 }

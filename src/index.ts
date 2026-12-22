@@ -102,8 +102,8 @@ export interface EveForwardRule {
 }
 
 export interface EveAllowTransformEntry {
-  headers?: Record<string, string | EveHeaderTransformValue>;
-  methods?: string[];
+  headers?: Readonly<Record<string, string | EveHeaderTransformValue>>;
+  methods?: readonly string[];
   pathPrefix?: string;
   path_prefix?: string;
   placeholder?: string;
@@ -114,10 +114,10 @@ export interface EveAllowTransformEntry {
 }
 
 export interface EveAllowDomainRule {
-  transform?: EveAllowTransformEntry[];
-  transformHeaders?: Record<string, string | EveHeaderTransformValue>;
-  headers?: Record<string, string | EveHeaderTransformValue>;
-  methods?: string[];
+  transform?: readonly EveAllowTransformEntry[];
+  transformHeaders?: Readonly<Record<string, string | EveHeaderTransformValue>>;
+  headers?: Readonly<Record<string, string | EveHeaderTransformValue>>;
+  methods?: readonly string[];
   pathPrefix?: string;
   path_prefix?: string;
   match?: EveMatchFilter;
@@ -321,10 +321,12 @@ function shellQuote(arg: string): string {
 }
 
 function normalizeOutboundMode(mode: string | undefined, hasAllowSignals: boolean): OutboundMode {
+  if (mode === undefined || mode === "") return hasAllowSignals ? "allow" : "open";
   if (mode === "allow-all" || mode === "open") return "open";
   if (mode === "deny-all" || mode === "deny") return "deny";
   if (mode === "custom" || mode === "allow") return "allow";
-  return hasAllowSignals ? "allow" : "open";
+  if (mode === "learn") return "learn" as OutboundMode;
+  throw new Error(`Unsupported ring0 networkPolicy outbound mode: "${mode}"`);
 }
 
 function extractMatchFilter(
@@ -419,7 +421,7 @@ export function translateEveNetworkPolicy(
     };
   }
 
-  const strict = Boolean(options.strict);
+  const strict = options.strict ?? true;
   if (
     strict &&
     evePolicy.subnets &&
@@ -533,9 +535,10 @@ export function translateEveNetworkPolicy(
       const itemOidc = Boolean(
         item.attachOIDCToken ?? item.attach_oidc_token ?? topAttachOIDC,
       );
-      const itemMethods = item.methods ?? item.match?.methods ?? [];
+      const itemExtracted = extractMatchFilter(item.match, strict);
+      const itemMethods = item.methods ?? itemExtracted.methods;
       const itemPathPrefix =
-        item.pathPrefix ?? item.path_prefix ?? item.match?.pathPrefix ?? "";
+        item.pathPrefix ?? item.path_prefix ?? itemExtracted.pathPrefix;
 
       if (item.headers && typeof item.headers === "object") {
         pushHeaderEntries(credentials, domain, item.headers, {
@@ -575,9 +578,10 @@ export function translateEveNetworkPolicy(
         const entryOidc = Boolean(
           entry.attachOIDCToken ?? entry.attach_oidc_token ?? topAttachOIDC,
         );
-        const entryMethods = entry.methods ?? entry.match?.methods ?? [];
+        const entryExtracted = extractMatchFilter(entry.match, strict);
+        const entryMethods = entry.methods ?? entryExtracted.methods;
         const entryPathPrefix =
-          entry.pathPrefix ?? entry.path_prefix ?? entry.match?.pathPrefix ?? "";
+          entry.pathPrefix ?? entry.path_prefix ?? entryExtracted.pathPrefix;
 
         if (entry.headers && typeof entry.headers === "object") {
           pushHeaderEntries(credentials, domain, entry.headers, {
@@ -620,10 +624,11 @@ export function translateEveNetworkPolicy(
       if (!fwd || typeof fwd !== "object" || !fwd.domain) continue;
       const domain = String(fwd.domain).trim();
       allowDomainsSet.add(domain);
+      const fwdExtracted = extractMatchFilter(fwd.match, strict);
       credentials.push({
         domain,
-        methods: fwd.methods ?? fwd.match?.methods ?? [],
-        path_prefix: fwd.pathPrefix ?? fwd.path_prefix ?? fwd.match?.pathPrefix ?? "",
+        methods: fwd.methods ?? fwdExtracted.methods,
+        path_prefix: fwd.pathPrefix ?? fwd.path_prefix ?? fwdExtracted.pathPrefix,
         header_name: fwd.headerName ?? fwd.header_name ?? "x-ring0-forward",
         placeholder: fwd.placeholder ?? "",
         secret_ref: fwd.secretRef ?? fwd.secret_ref ?? "",
@@ -696,8 +701,13 @@ export function translateEveNetworkPolicy(
       }))
     : [];
 
+  const hasExplicitAllowDomains =
+    evePolicy.allowDomains !== undefined || evePolicy.allow_domains !== undefined;
   const hasAllowSignals =
-    allowDomainsSet.size > 0 || credentials.length > 0 || Boolean(evePolicy.allow);
+    hasExplicitAllowDomains ||
+    allowDomainsSet.size > 0 ||
+    credentials.length > 0 ||
+    Boolean(evePolicy.allow);
   const explicitMode = evePolicy.outbound ?? evePolicy.mode;
   const outbound =
     wildcardOpen && !explicitMode
@@ -741,7 +751,7 @@ export class Ring0EveSandbox {
 
   /**
    * Return the Wake-on-HTTP / WebSocket edge URL for an exposed port.
-   * Requests to this URL transparently wake a hibernated sandbox in ~350-500ms.
+   * Requests to this URL transparently wake a hibernated sandbox with sub-second RAM+disk restore.
    */
   previewUrl(port: number, subpath = ""): string {
     if (!Number.isInteger(port) || port < 1 || port > 65535) {
@@ -884,7 +894,7 @@ export class Ring0EveSandbox {
     return res;
   }
 
-  /** Wake a hibernated sandbox (~350-500ms RAM+disk restore). */
+  /** Wake a hibernated sandbox (sub-second live RAM+disk restore). */
   async wake(opts: { reason?: WakeReason } = {}): Promise<WakeResponse> {
     const res = await this.client.wakeSandbox(this.id, { reason: opts.reason });
     if (res?.sandbox) {
@@ -1058,6 +1068,8 @@ export {
   type EveSandboxSessionContext,
   type EveSandboxSessionEndOptions,
   type EveSandboxSessionIdleOptions,
+  type BoundRing0SandboxProvider,
+  type Ring0EveSandboxProvider,
   type Ring0PreparedArtifact,
   type Ring0ProviderPolicyInput,
   type Ring0SandboxEnvironmentOptions,

@@ -327,7 +327,7 @@ describe("Eve 1.6 SandboxProvider (createRing0SandboxDefinition / createRing0San
 
     class FakeSessionGone extends Error {}
     class FakeTemplateMissing extends Error {
-      constructor(public readonly details: { providerName: string; reason?: string; templateKey?: string }) {
+      constructor(public readonly details: { providerName: string; reason?: string; templateKey: string }) {
         super(details.reason ?? "missing");
       }
     }
@@ -433,5 +433,86 @@ describe("Eve 1.6 SandboxProvider (createRing0SandboxDefinition / createRing0San
     const def = createRing0SandboxDefinition();
     assert.equal(def.name, "ring0");
     assert.equal(def.stateProtocolVersion, 1);
+  });
+
+  it("preserves environment options, open options, session methods, and extensions when bound to Eve's generic defineSandboxProvider", async () => {
+    const ENV_SYM = Symbol("eve.env");
+    interface MockSandboxSession {
+      run(opts: { command: string }): PromiseLike<{ exitCode: number; stdout: string; stderr: string }>;
+    }
+    type MockRuntimeSession<S extends MockSandboxSession> = S & {
+      delete(): Promise<void>;
+      stop(): Promise<void>;
+    };
+    interface MockSandboxEnv<Open, Session extends MockSandboxSession> {
+      readonly [ENV_SYM]: true;
+      readonly provider: string;
+      open(options?: Open): Promise<MockRuntimeSession<Session>>;
+    }
+    interface MockSandboxProvider<EnvOpts, OpenOpts, Session extends MockSandboxSession> {
+      readonly name: string;
+      environment(
+        options?: Readonly<
+          EnvOpts & {
+            readonly prepare?: (sandbox: Session) => void | Promise<void>;
+            readonly idleTimeoutMs?: number | false;
+          }
+        >,
+      ): MockSandboxEnv<OpenOpts, Session>;
+    }
+    class StrictTemplateNotProvisionedError extends Error {
+      readonly providerName: string;
+      readonly templateKey: string;
+      constructor(input: { readonly providerName: string; readonly reason?: string; readonly templateKey: string }) {
+        super(input.reason ?? input.templateKey);
+        this.providerName = input.providerName;
+        this.templateKey = input.templateKey;
+      }
+    }
+    function genericDefineSandboxProvider<
+      EnvOpts extends object = object,
+      OpenOpts extends object | undefined = undefined,
+      _Artifact = unknown,
+      _State = unknown,
+      Ext extends object = object,
+    >(def: {
+      readonly name: string;
+      environment(options: EnvOpts): unknown;
+    }): MockSandboxProvider<EnvOpts, OpenOpts, MockSandboxSession & Ext> {
+      return {
+        name: def.name,
+        environment: () => ({
+          [ENV_SYM]: true as const,
+          provider: def.name,
+          open: async () =>
+            ({
+              run: async () => ({ exitCode: 0, stdout: "", stderr: "" }),
+              delete: async () => {},
+              stop: async () => {},
+            }) as unknown as MockRuntimeSession<MockSandboxSession & Ext>,
+        }),
+      };
+    }
+
+    const Ring0Sandbox = createRing0SandboxProvider({
+      defineSandboxProvider: genericDefineSandboxProvider,
+      SandboxTemplateNotProvisionedError: StrictTemplateNotProvisionedError,
+    });
+    const env = Ring0Sandbox.environment({
+      size: "micro",
+      idleTimeoutMs: 60_000,
+      idleHibernateSecs: 180,
+      prepare: async (sandbox) => {
+        const res = await sandbox.run({ command: "true" });
+        const url: string = sandbox.previewUrl(3000);
+        assert.equal(res.exitCode, 0);
+        assert.equal(typeof url, "string");
+      },
+    });
+    assert.equal(env[ENV_SYM], true);
+    assert.equal(env.provider, "ring0");
+    const opened = await env.open({ size: "small" });
+    assert.equal(typeof opened.delete, "function");
+    assert.equal(typeof opened.run, "function");
   });
 });

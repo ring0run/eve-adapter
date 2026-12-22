@@ -15,7 +15,7 @@ If you are using an AI coding agent with this repository, point it to [`AGENTS.m
 ## Highlights
 
 - **Direct Eve `networkPolicy` translation:** Maps Eve's `transformHeaders`, `allow`, and `forwardURL` + `attachOIDCToken` directly onto `ring0.run`'s host-enforced Safe YOLO egress policy so real secrets stay off the VM.
-- **Durable hibernation and Wake-on-HTTP:** `hibernate()` saves live RAM and disk state with zero compute billing while asleep; requests to `sandbox.previewUrl(port)` wake the microVM transparently in under 500 ms with processes and sockets intact.
+- **Durable hibernation and Wake-on-HTTP:** `hibernate()` saves live RAM and disk state with zero compute billing while asleep; requests to `sandbox.previewUrl(port)` wake the microVM transparently in sub-second latency with processes and sockets intact.
 - **Live sandbox branching:** `sandbox.fork()` clones a running sandbox's RAM and disk into an independent microVM for parallel agent worktrees.
 
 ## Installation
@@ -24,7 +24,7 @@ If you are using an AI coding agent with this repository, point it to [`AGENTS.m
 npm install @ring0/eve-adapter
 ```
 
-## Quick Start (Eve 1.6 `defineSandboxProvider` in `agent/sandbox/sandbox.ts`)
+## Quick Start (Eve `defineSandboxProvider` in `agent/sandbox/sandbox.ts`)
 
 Only `RING0_API_KEY` is required (`https://api.ring0.run` and `https://on.ring0.run` are used by default):
 
