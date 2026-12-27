@@ -342,4 +342,90 @@ describe("@ring0/eve-adapter", () => {
     await attached.destroy();
     await resumed.destroy();
   });
+
+  it("preserves forwardURL and attachOIDCToken on header-less transforms and empty headers, and fails closed in strict mode", () => {
+    // 1. Entry-level forwardURL + attachOIDCToken inside header-less transform entry
+    const entryForward = translateEveNetworkPolicy({
+      allow: {
+        "internal.acme.com": [
+          {
+            transform: [
+              {
+                forwardURL: "https://gateway.acme.com/egress",
+                attachOIDCToken: true,
+                methods: ["POST"],
+                pathPrefix: "/v1/",
+              },
+            ],
+          },
+        ],
+      },
+    })!;
+    assert.equal(entryForward.outbound, "allow");
+    assert.deepEqual(entryForward.allow_domains, ["internal.acme.com"]);
+    assert.equal(entryForward.credentials?.length, 1);
+    assert.deepEqual(entryForward.credentials?.[0], {
+      domain: "internal.acme.com",
+      methods: ["POST"],
+      path_prefix: "/v1/",
+      header_name: "x-ring0-forward",
+      placeholder: "",
+      secret_ref: "",
+      forward_url: "https://gateway.acme.com/egress",
+      attach_oidc_token: true,
+    });
+
+    // 2. Rule-level forwardURL with empty headers object on transform entry
+    const ruleForwardEmptyHeaders = translateEveNetworkPolicy({
+      allow: {
+        "payments.acme.com": [
+          {
+            forwardURL: "https://gateway.acme.com/pay",
+            attachOIDCToken: true,
+            transform: [{ headers: {} }],
+          },
+        ],
+      },
+    })!;
+    assert.equal(ruleForwardEmptyHeaders.credentials?.length, 1);
+    assert.equal(ruleForwardEmptyHeaders.credentials?.[0]?.forward_url, "https://gateway.acme.com/pay");
+    assert.equal(ruleForwardEmptyHeaders.credentials?.[0]?.attach_oidc_token, true);
+
+    // 3. Top-level forwardURL with header-less transform entry
+    const topForward = translateEveNetworkPolicy({
+      forwardURL: "https://gateway.acme.com/top",
+      attachOIDCToken: true,
+      allow: {
+        "corp.acme.com": [{ transform: [{ pathPrefix: "/api/" }] }],
+      },
+    })!;
+    assert.equal(topForward.credentials?.length, 1);
+    assert.equal(topForward.credentials?.[0]?.forward_url, "https://gateway.acme.com/top");
+    assert.equal(topForward.credentials?.[0]?.path_prefix, "/api/");
+    assert.equal(topForward.credentials?.[0]?.attach_oidc_token, true);
+
+    // 4. Allow rule with secretRef + headerName without transform/forwardURL emits credential rule
+    const directSecret = translateEveNetworkPolicy({
+      allow: {
+        "api.openai.com": [{ headerName: "Authorization", secretRef: "secret:OPENAI_API_KEY" }],
+      },
+    })!;
+    assert.equal(directSecret.credentials?.length, 1);
+    assert.equal(directSecret.credentials?.[0]?.header_name, "Authorization");
+    assert.equal(directSecret.credentials?.[0]?.secret_ref, "secret:OPENAI_API_KEY");
+
+    // 5. Strict mode rejects attachOIDCToken without forwardURL or headers
+    assert.throws(
+      () =>
+        translateEveNetworkPolicy(
+          {
+            allow: {
+              "orphan.acme.com": [{ transform: [{ attachOIDCToken: true }] }],
+            },
+          },
+          { strict: true },
+        ),
+      /produced no credential rule/i,
+    );
+  });
 });

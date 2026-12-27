@@ -443,29 +443,152 @@ function makeKillTreeCommand(pidFile: string): string {
   ].join("\n");
 }
 
-function isStrictNativePolicy(policy: Ring0ProviderPolicyInput): policy is NetworkPolicy {
-  if (typeof policy !== "object" || policy === null) return false;
-  if ("allow" in policy || "transformHeaders" in policy || "transform_headers" in policy || "subnets" in policy) {
-    return false;
+const NATIVE_ONLY_POLICY_KEYS: ReadonlySet<string> = new Set([
+  "l7_rules",
+  "git_rules",
+  "postgres_rules",
+  "ssh_rules",
+  "redis_rules",
+  "mysql_rules",
+  "mongo_rules",
+  "kafka_rules",
+  "budget_group_id",
+  "learn_window_secs",
+  "learn_started_unix",
+  "learn_until_unix",
+  "auto_locked_unix",
+  "observed_domains",
+  "doom_loop_guard",
+  "vcr",
+  "dlp",
+  "upstream_proxy",
+]);
+
+const SHARED_POLICY_KEYS: ReadonlySet<string> = new Set([
+  "outbound",
+  "inbound",
+  "allow_domains",
+  "credentials",
+  "budgets",
+  "approvals",
+]);
+
+const EVE_ONLY_POLICY_KEYS: ReadonlySet<string> = new Set([
+  "mode",
+  "allow",
+  "subnets",
+  "allowDomains",
+  "transformHeaders",
+  "transform_headers",
+  "forward",
+  "forwardRules",
+  "methods",
+  "pathPrefix",
+  "path_prefix",
+  "forwardURL",
+  "forward_url",
+  "attachOIDCToken",
+  "attach_oidc_token",
+]);
+
+const EVE_ONLY_CREDENTIAL_KEYS: ReadonlySet<string> = new Set([
+  "pathPrefix",
+  "headerName",
+  "secretRef",
+  "forwardURL",
+  "attachOIDCToken",
+]);
+
+const EVE_ONLY_BUDGET_KEYS: ReadonlySet<string> = new Set([
+  "maxRequests",
+  "windowSecs",
+  "pathPrefix",
+]);
+
+const EVE_ONLY_APPROVAL_KEYS: ReadonlySet<string> = new Set([
+  "webhookUrl",
+  "timeoutSecs",
+  "pathPrefix",
+]);
+
+const NATIVE_OUTBOUND_VALUES: ReadonlySet<string> = new Set(["open", "allow", "deny", "learn"]);
+const EVE_ONLY_OUTBOUND_VALUES: ReadonlySet<string> = new Set(["allow-all", "deny-all", "custom"]);
+
+function arrayItemsHaveAnyKey(items: unknown, keys: ReadonlySet<string>): boolean {
+  if (!Array.isArray(items)) return false;
+  for (const item of items) {
+    if (item && typeof item === "object" && !Array.isArray(item)) {
+      for (const k of Object.keys(item as Record<string, unknown>)) {
+        if (keys.has(k) && (item as Record<string, unknown>)[k] !== undefined) {
+          return true;
+        }
+      }
+    }
   }
-  const outbound = (policy as Record<string, unknown>).outbound;
-  return outbound === "open" || outbound === "allow" || outbound === "deny" || outbound === "learn";
+  return false;
 }
 
 function resolveNetworkPolicy(policy: Ring0ProviderPolicyInput | undefined): NetworkPolicy | undefined {
   if (policy === undefined) return undefined;
-  if (isStrictNativePolicy(policy)) {
-    return {
-      ...policy,
-      outbound: policy.outbound ?? "open",
-      inbound: policy.inbound ?? "ring0-only",
-      allow_domains: [...(policy.allow_domains ?? [])],
-      credentials: [...(policy.credentials ?? [])],
-      budgets: [...(policy.budgets ?? [])],
-      approvals: [...(policy.approvals ?? [])],
-    };
+  if (typeof policy === "string") {
+    return translateEveNetworkPolicy(policy, { strict: true });
   }
-  return translateEveNetworkPolicy(policy as EveNetworkPolicy, { strict: true });
+  if (typeof policy !== "object" || policy === null || Array.isArray(policy)) {
+    throw new Error("networkPolicy must be a policy object or shorthand string");
+  }
+
+  const record = policy as Record<string, unknown>;
+  let hasNativeOnlyKey = false;
+  let hasEveOnlySignal = false;
+
+  for (const [key, value] of Object.entries(record)) {
+    if (value === undefined) continue;
+    if (NATIVE_ONLY_POLICY_KEYS.has(key)) {
+      hasNativeOnlyKey = true;
+    } else if (EVE_ONLY_POLICY_KEYS.has(key)) {
+      hasEveOnlySignal = true;
+    } else if (!SHARED_POLICY_KEYS.has(key)) {
+      throw new Error(`Unknown networkPolicy key "${key}"`);
+    }
+  }
+
+  if (typeof record.outbound === "string" && EVE_ONLY_OUTBOUND_VALUES.has(record.outbound)) {
+    hasEveOnlySignal = true;
+  }
+  if (
+    arrayItemsHaveAnyKey(record.credentials, EVE_ONLY_CREDENTIAL_KEYS) ||
+    arrayItemsHaveAnyKey(record.budgets, EVE_ONLY_BUDGET_KEYS) ||
+    arrayItemsHaveAnyKey(record.approvals, EVE_ONLY_APPROVAL_KEYS)
+  ) {
+    hasEveOnlySignal = true;
+  }
+
+  if (hasNativeOnlyKey && hasEveOnlySignal) {
+    throw new Error(
+      "Cannot mix native Ring0 NetworkPolicy fields with Eve networkPolicy fields in the same policy object",
+    );
+  }
+
+  if (hasEveOnlySignal) {
+    return translateEveNetworkPolicy(policy as EveNetworkPolicy, { strict: true });
+  }
+
+  const nativePolicy = policy as NetworkPolicy;
+  if (nativePolicy.outbound !== undefined && !NATIVE_OUTBOUND_VALUES.has(String(nativePolicy.outbound))) {
+    throw new Error(`Unsupported ring0 networkPolicy outbound mode: "${String(nativePolicy.outbound)}"`);
+  }
+
+  const hasAllowSignals =
+    (nativePolicy.allow_domains?.length ?? 0) > 0 || (nativePolicy.credentials?.length ?? 0) > 0;
+  return {
+    ...nativePolicy,
+    outbound: nativePolicy.outbound ?? (hasAllowSignals ? "allow" : "open"),
+    inbound: nativePolicy.inbound ?? "ring0-only",
+    allow_domains: [...(nativePolicy.allow_domains ?? [])],
+    credentials: [...(nativePolicy.credentials ?? [])],
+    budgets: [...(nativePolicy.budgets ?? [])],
+    approvals: [...(nativePolicy.approvals ?? [])],
+  };
 }
 
 async function runLimited<T>(items: readonly T[], width: number, fn: (item: T) => Promise<void>): Promise<void> {
@@ -640,28 +763,76 @@ export function createRing0SandboxDefinition(
 
         let stdoutCtrl: ReadableStreamDefaultController<Uint8Array> | undefined;
         let stderrCtrl: ReadableStreamDefaultController<Uint8Array> | undefined;
-        let closed = false;
+        let stdoutClosed = false;
+        let stderrClosed = false;
+
+        const enqueueStdout = (chunk: Uint8Array) => {
+          if (stdoutClosed || !stdoutCtrl) return;
+          try {
+            stdoutCtrl.enqueue(chunk);
+          } catch {
+            stdoutClosed = true;
+          }
+        };
+        const enqueueStderr = (chunk: Uint8Array) => {
+          if (stderrClosed || !stderrCtrl) return;
+          try {
+            stderrCtrl.enqueue(chunk);
+          } catch {
+            stderrClosed = true;
+          }
+        };
         const closeStreams = () => {
-          if (closed) return;
-          closed = true;
-          stdoutCtrl?.close();
-          stderrCtrl?.close();
+          if (!stdoutClosed) {
+            stdoutClosed = true;
+            try {
+              stdoutCtrl?.close();
+            } catch {
+              // Stream was already cancelled or closed by consumer.
+            }
+          }
+          if (!stderrClosed) {
+            stderrClosed = true;
+            try {
+              stderrCtrl?.close();
+            } catch {
+              // Stream was already cancelled or closed by consumer.
+            }
+          }
         };
         const failStreams = (error: unknown) => {
-          if (closed) return;
-          closed = true;
-          stdoutCtrl?.error(error);
-          stderrCtrl?.error(error);
+          if (!stdoutClosed) {
+            stdoutClosed = true;
+            try {
+              stdoutCtrl?.error(error);
+            } catch {
+              // Stream was already cancelled or closed by consumer.
+            }
+          }
+          if (!stderrClosed) {
+            stderrClosed = true;
+            try {
+              stderrCtrl?.error(error);
+            } catch {
+              // Stream was already cancelled or closed by consumer.
+            }
+          }
         };
 
         const stdout = new ReadableStream<Uint8Array>({
           start(c) {
             stdoutCtrl = c;
           },
+          cancel() {
+            stdoutClosed = true;
+          },
         });
         const stderr = new ReadableStream<Uint8Array>({
           start(c) {
             stderrCtrl = c;
+          },
+          cancel() {
+            stderrClosed = true;
           },
         });
 
@@ -701,9 +872,9 @@ export function createRing0SandboxDefinition(
                   ? (JSON.parse(frame.data) as { readonly data?: string; readonly exit_code?: number })
                   : {};
                 if (frame.event === "stdout" && payload.data) {
-                  stdoutCtrl?.enqueue(encoder.encode(payload.data));
+                  enqueueStdout(encoder.encode(payload.data));
                 } else if (frame.event === "stderr" && payload.data) {
-                  stderrCtrl?.enqueue(encoder.encode(payload.data));
+                  enqueueStderr(encoder.encode(payload.data));
                 } else if (frame.event === "exit") {
                   if (typeof payload.exit_code !== "number" || !Number.isFinite(payload.exit_code)) {
                     throw new Error("Ring0 exec stream emitted an exit event without a numeric exit_code");
@@ -723,8 +894,8 @@ export function createRing0SandboxDefinition(
               readonly stdout: string;
               readonly stderr: string;
             };
-            if (result.stdout) stdoutCtrl?.enqueue(encoder.encode(result.stdout));
-            if (result.stderr) stderrCtrl?.enqueue(encoder.encode(result.stderr));
+            if (result.stdout) enqueueStdout(encoder.encode(result.stdout));
+            if (result.stderr) enqueueStderr(encoder.encode(result.stderr));
             closeStreams();
             return { exitCode: result.exit_code };
           } catch (error) {
@@ -919,14 +1090,21 @@ export function createRing0SandboxDefinition(
           const client = getClient();
           const sandboxName = ring0SessionName(ctx.session.id, namePrefix);
 
+          const finalizeStarted = async (target: Sandbox) => {
+            const awake = await ensureAwake(client, target);
+            if (!artifact.snapshotId) {
+              await ensureWorkspaceRoot(client, awake.id);
+            }
+            return {
+              connection: createConnection(client, awake.id, sandboxName, workspaceRoot, commandTimeoutSecs),
+              state: { version: 1 as const, sandboxId: awake.id, sandboxName },
+            };
+          };
+
           const existing = await findLiveByName(client, sandboxName);
           const firstExisting = existing[0];
           if (firstExisting) {
-            const awake = await ensureAwake(client, firstExisting);
-            return {
-              connection: createConnection(client, awake.id, sandboxName, workspaceRoot, commandTimeoutSecs),
-              state: { version: 1, sandboxId: awake.id, sandboxName },
-            };
+            return await finalizeStarted(firstExisting);
           }
 
           const mergedEnv: Record<string, string> = {
@@ -959,35 +1137,29 @@ export function createRing0SandboxDefinition(
             if (error instanceof Ring0Error && error.status === 409) {
               const raced = (await findLiveByName(client, sandboxName))[0];
               if (raced) {
-                const awake = await ensureAwake(client, raced);
-                return {
-                  connection: createConnection(client, awake.id, sandboxName, workspaceRoot, commandTimeoutSecs),
-                  state: { version: 1, sandboxId: awake.id, sandboxName },
-                };
+                return await finalizeStarted(raced);
               }
             }
             throw error;
           }
 
-          const concurrent = await findLiveByName(client, sandboxName);
-          const winner = concurrent[0];
-          if (winner && winner.id !== created.id) {
-            await client.destroySandbox(created.id).catch(() => {});
-            const awake = await ensureAwake(client, winner);
-            return {
-              connection: createConnection(client, awake.id, sandboxName, workspaceRoot, commandTimeoutSecs),
-              state: { version: 1, sandboxId: awake.id, sandboxName },
-            };
-          }
+          let createdDestroyed = false;
+          try {
+            const concurrent = await findLiveByName(client, sandboxName);
+            const winner = concurrent[0];
+            if (winner && winner.id !== created.id) {
+              createdDestroyed = true;
+              await client.destroySandbox(created.id).catch(() => {});
+              return await finalizeStarted(winner);
+            }
 
-          const awake = await ensureAwake(client, created);
-          if (!artifact.snapshotId) {
-            await ensureWorkspaceRoot(client, awake.id);
+            return await finalizeStarted(created);
+          } catch (error) {
+            if (!createdDestroyed) {
+              await client.destroySandbox(created.id).catch(() => {});
+            }
+            throw error;
           }
-          return {
-            connection: createConnection(client, awake.id, sandboxName, workspaceRoot, commandTimeoutSecs),
-            state: { version: 1, sandboxId: awake.id, sandboxName },
-          };
         },
 
         async resume(_ctx, _rawArtifact, rawState) {

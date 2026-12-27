@@ -515,4 +515,178 @@ describe("Eve 1.6 SandboxProvider (createRing0SandboxDefinition / createRing0San
     assert.equal(typeof opened.delete, "function");
     assert.equal(typeof opened.run, "function");
   });
+
+  it("classifies native NetworkPolicy without outbound and Eve policies with outbound open/allow + forwardRules/camelCase keys accurately", async () => {
+    const fake = createFakeApi();
+    const def = createRing0SandboxDefinition();
+    const impl = def.environment({
+      apiKey: "ring0_test",
+      retryAttempts: 1,
+      fetch: fake.fetchImpl,
+    });
+
+    const sCtx: EveSandboxSessionContext = { kind: "session", session: { id: "dialect-test" } };
+    // 1. Native NetworkPolicy omitting outbound keeps l7_rules, git_rules, dlp intact
+    const nativePolicy = {
+      l7_rules: [{ action: "deny" as const, domain: "api.github.com", methods: ["DELETE"], path_prefix: "/repos/" }],
+      git_rules: [{ domain: "github.com", repo_prefix: "acme/", protected_refs: ["refs/heads/main"] }],
+      dlp: { enabled: true, action: "block" as const, detect_pii: true },
+    };
+    const started = await impl.start(sCtx, { networkPolicy: nativePolicy }, { snapshotId: null });
+    const createdSbx = fake.sandboxes.get(started.state.sandboxId)!;
+    const applied1 = createdSbx.network_policy as Record<string, any>;
+    assert.equal(applied1.l7_rules.length, 1);
+    assert.equal(applied1.git_rules.length, 1);
+    assert.equal(applied1.dlp.enabled, true);
+
+    // 2. Eve policy with outbound: 'open' + forwardRules translates forwardRules instead of dropping them
+    assert.ok(started.connection.extensions);
+    await started.connection.extensions.setNetworkPolicy({
+      outbound: "open",
+      forwardRules: [{ domain: "api.internal.acme", forwardURL: "https://gw.acme.com/egress", attachOIDCToken: true }],
+    });
+    const applied2 = createdSbx.network_policy as Record<string, any>;
+    assert.equal(applied2.credentials.length, 1);
+    assert.equal(applied2.credentials[0].forward_url, "https://gw.acme.com/egress");
+    assert.equal(applied2.credentials[0].attach_oidc_token, true);
+
+    // 3. Eve policy with outbound: 'allow' + nested camelCase pathPrefix/forwardURL/webhookUrl translates properly
+    await started.connection.extensions.setNetworkPolicy({
+      outbound: "allow",
+      credentials: [
+        {
+          domain: "api.stripe.com",
+          header_name: "Authorization",
+          secret_ref: "secret:STRIPE_KEY",
+          pathPrefix: "/v1/charges",
+          forwardURL: "https://gw.acme.com/stripe",
+        },
+      ],
+      approvals: [
+        {
+          id: "apr-1",
+          domain: "api.stripe.com",
+          webhookUrl: "https://hooks.acme.com/approve",
+        },
+      ],
+    });
+    const applied3 = createdSbx.network_policy as Record<string, any>;
+    assert.equal(applied3.credentials[0].path_prefix, "/v1/charges");
+    assert.equal(applied3.credentials[0].forward_url, "https://gw.acme.com/stripe");
+    assert.equal(applied3.approvals[0].webhook_url, "https://hooks.acme.com/approve");
+
+    // 4. Mixing native-only and Eve-only keys or passing unknown keys throws in strict mode
+    const ext = started.connection.extensions;
+    await assert.rejects(
+      () =>
+        ext.setNetworkPolicy({
+          l7_rules: [{ action: "deny", domain: "example.com" }],
+          forwardRules: [{ domain: "example.com", forwardURL: "https://gw.acme.com" }],
+        } as any),
+      /Cannot mix native Ring0 NetworkPolicy/i,
+    );
+    await assert.rejects(
+      () =>
+        ext.setNetworkPolicy({
+          outbound: "allow",
+          unknownDirective: true,
+        } as any),
+      /Unknown networkPolicy key/i,
+    );
+
+    await impl.onSessionEnd(sCtx, started.state, { reason: "completed" });
+  });
+
+  it("handles cancelling stdout or stderr without rejecting wait() or hanging the peer stream", async () => {
+    const fake = createFakeApi();
+    const enc = new TextEncoder();
+    const customFetch: typeof globalThis.fetch = async (input, init) => {
+      const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url);
+      if (url.pathname.endsWith("/commands/stream")) {
+        // Multi-chunk SSE stream so stdout receives chunks AFTER consumer cancels it.
+        const body = new ReadableStream<Uint8Array>({
+          async start(controller) {
+            controller.enqueue(enc.encode(`event: stdout\ndata: ${JSON.stringify({ data: "chunk-1\n" })}\n\n`));
+            await new Promise((r) => setTimeout(r, 15));
+            controller.enqueue(enc.encode(`event: stdout\ndata: ${JSON.stringify({ data: "chunk-2\n" })}\n\n`));
+            controller.enqueue(enc.encode(`event: stderr\ndata: ${JSON.stringify({ data: "err-final\n" })}\n\n`));
+            controller.enqueue(enc.encode(`event: exit\ndata: ${JSON.stringify({ exit_code: 0 })}\n\n`));
+            controller.close();
+          },
+        });
+        return new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } });
+      }
+      return fake.fetchImpl(input, init);
+    };
+
+    const def = createRing0SandboxDefinition();
+    const impl = def.environment({
+      apiKey: "ring0_test",
+      retryAttempts: 1,
+      fetch: customFetch,
+    });
+    const sCtx: EveSandboxSessionContext = { kind: "session", session: { id: "cancel-stream-test" } };
+    const started = await impl.start(sCtx, undefined, { snapshotId: null });
+
+    const proc = await started.connection.spawn({
+      command: "echo many",
+      workingDirectory: "/workspace",
+      env: {},
+    });
+
+    // Cancel stdout immediately after reading the first chunk; stderr and wait() must still finish cleanly.
+    const stdoutReader = proc.stdout.getReader();
+    const first = await stdoutReader.read();
+    assert.equal(new TextDecoder().decode(first.value), "chunk-1\n");
+    await stdoutReader.cancel();
+
+    const [waitResult, stderrText] = await Promise.all([proc.wait(), readAll(proc.stderr)]);
+    assert.deepEqual(waitResult, { exitCode: 0 });
+    assert.equal(stderrText, "err-final\n");
+
+    await impl.onSessionEnd(sCtx, started.state, { reason: "completed" });
+  });
+
+  it("destroys created microVM when start() fails post-create and ensures workspaceRoot on reattach/retry", async () => {
+    const fake = createFakeApi();
+    let failFirstMkdir = true;
+    const customFetch: typeof globalThis.fetch = async (input, init) => {
+      const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url);
+      const rawBody = typeof init?.body === "string" ? init.body : undefined;
+      const body = rawBody ? (JSON.parse(rawBody) as Record<string, unknown>) : undefined;
+      if (url.pathname.endsWith("/commands") && String(body?.cmd ?? "").startsWith("mkdir -p --") && failFirstMkdir) {
+        failFirstMkdir = false;
+        return new Response(JSON.stringify({ exit_code: 1, stdout: "", stderr: "transient mkdir error", duration_ms: 1 }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return fake.fetchImpl(input, init);
+    };
+
+    const def = createRing0SandboxDefinition();
+    const impl = def.environment({
+      apiKey: "ring0_test",
+      retryAttempts: 1,
+      fetch: customFetch,
+    });
+    const sCtx: EveSandboxSessionContext = { kind: "session", session: { id: "start-cleanup-test" } };
+
+    // 1. Failed ensureWorkspaceRoot destroys the newly created sandbox so it never leaks
+    await assert.rejects(() => impl.start(sCtx, undefined, { snapshotId: null }), /Failed to create workspace root/);
+    assert.equal(fake.sandboxes.size, 0, "created sandbox must be destroyed on post-create start() failure");
+
+    // 2. Reattaching to an existing sandbox with no template snapshot still runs idempotent ensureWorkspaceRoot
+    const started = await impl.start(sCtx, undefined, { snapshotId: null });
+    const mkdirBefore = fake.requests.filter(
+      (r) => r.method === "POST" && r.path.endsWith("/commands") && String((r.body as any)?.cmd ?? "").startsWith("mkdir -p --"),
+    ).length;
+    await impl.start(sCtx, undefined, { snapshotId: null });
+    const mkdirAfter = fake.requests.filter(
+      (r) => r.method === "POST" && r.path.endsWith("/commands") && String((r.body as any)?.cmd ?? "").startsWith("mkdir -p --"),
+    ).length;
+    assert.equal(mkdirAfter, mkdirBefore + 1, "reattaching without template snapshot must still ensure workspaceRoot");
+
+    await impl.onSessionEnd(sCtx, started.state, { reason: "completed" });
+  });
 });

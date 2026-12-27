@@ -486,6 +486,8 @@ export function translateEveNetworkPolicy(
         const rulePathPrefix =
           rule.pathPrefix ?? rule.path_prefix ?? extracted.pathPrefix;
 
+        const ruleSecretRef = rule.secretRef ?? rule.secret_ref ?? "";
+        const ruleHeaderName = rule.headerName ?? rule.header_name;
         const transforms: EveAllowTransformEntry[] = Array.isArray(rule.transform)
           ? rule.transform
           : rule.transformHeaders
@@ -494,31 +496,78 @@ export function translateEveNetworkPolicy(
               ? [{ headers: rule.headers }]
               : [];
 
+        const beforeRuleCount = credentials.length;
         if (transforms.length > 0) {
           for (const tr of transforms) {
+            const trMethods = tr?.methods ?? ruleMethods;
+            const trPathPrefix = tr?.pathPrefix ?? tr?.path_prefix ?? rulePathPrefix;
+            const trForwardURL = tr?.forwardURL ?? tr?.forward_url ?? ruleForwardURL;
+            const trAttachOIDC = Boolean(
+              tr?.attachOIDCToken ?? tr?.attach_oidc_token ?? ruleAttachOIDC,
+            );
+            const beforeTransformCount = credentials.length;
             if (tr?.headers && typeof tr.headers === "object") {
               pushHeaderEntries(credentials, domain, tr.headers, {
-                methods: tr.methods ?? ruleMethods,
-                pathPrefix: tr.pathPrefix ?? tr.path_prefix ?? rulePathPrefix,
+                methods: [...trMethods],
+                pathPrefix: trPathPrefix,
                 placeholder: tr.placeholder,
                 defaultEmptyPlaceholder: true,
-                forwardURL: tr.forwardURL ?? tr.forward_url ?? ruleForwardURL,
-                attachOIDCToken:
-                  tr.attachOIDCToken ?? tr.attach_oidc_token ?? ruleAttachOIDC,
+                forwardURL: trForwardURL,
+                attachOIDCToken: trAttachOIDC,
+              });
+            }
+            if (credentials.length === beforeTransformCount && trForwardURL) {
+              credentials.push({
+                domain,
+                methods: [...trMethods],
+                path_prefix: trPathPrefix,
+                header_name: ruleHeaderName ?? "x-ring0-forward",
+                placeholder: tr?.placeholder ?? rule.placeholder ?? "",
+                secret_ref: ruleSecretRef,
+                forward_url: trForwardURL,
+                attach_oidc_token: trAttachOIDC,
               });
             }
           }
         } else if (ruleForwardURL) {
           credentials.push({
             domain,
-            methods: ruleMethods,
+            methods: [...ruleMethods],
             path_prefix: rulePathPrefix,
-            header_name: rule.headerName ?? rule.header_name ?? "x-ring0-forward",
+            header_name: ruleHeaderName ?? "x-ring0-forward",
             placeholder: rule.placeholder ?? "",
-            secret_ref: rule.secretRef ?? rule.secret_ref ?? "",
+            secret_ref: ruleSecretRef,
             forward_url: ruleForwardURL,
             attach_oidc_token: ruleAttachOIDC,
           });
+        } else if (ruleSecretRef) {
+          const resolvedHeaderName = ruleHeaderName ?? "Authorization";
+          credentials.push({
+            domain,
+            methods: [...ruleMethods],
+            path_prefix: rulePathPrefix,
+            header_name: resolvedHeaderName,
+            placeholder: rule.placeholder ?? defaultPlaceholder(domain, resolvedHeaderName),
+            secret_ref: ruleSecretRef,
+            forward_url: "",
+            attach_oidc_token: ruleAttachOIDC,
+          });
+        }
+
+        const hadEnforcementDirective =
+          Boolean(ruleForwardURL || ruleSecretRef || ruleAttachOIDC || ruleHeaderName) ||
+          transforms.some((tr) =>
+            Boolean(
+              tr?.forwardURL ||
+                tr?.forward_url ||
+                tr?.attachOIDCToken ||
+                tr?.attach_oidc_token,
+            ),
+          );
+        if (strict && hadEnforcementDirective && credentials.length === beforeRuleCount) {
+          throw new Error(
+            `ring0 networkPolicy allow rule for "${domain}" specifies forwarding, OIDC, or secret injection directives that produced no credential rule`,
+          );
         }
       }
     }
@@ -583,6 +632,7 @@ export function translateEveNetworkPolicy(
         const entryPathPrefix =
           entry.pathPrefix ?? entry.path_prefix ?? entryExtracted.pathPrefix;
 
+        const beforeEntryCount = credentials.length;
         if (entry.headers && typeof entry.headers === "object") {
           pushHeaderEntries(credentials, domain, entry.headers, {
             methods: entryMethods,
@@ -591,7 +641,8 @@ export function translateEveNetworkPolicy(
             forwardURL: entryForward,
             attachOIDCToken: entryOidc,
           });
-        } else if (entryForward) {
+        }
+        if (credentials.length === beforeEntryCount && entryForward) {
           credentials.push({
             domain,
             methods: entryMethods,
